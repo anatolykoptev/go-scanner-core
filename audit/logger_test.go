@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -152,5 +153,147 @@ func TestLogger_HashChainLinks(t *testing.T) {
 		if err := verifyHash(e); err != nil {
 			t.Errorf("event[%d] hash invalid: %v", i, err)
 		}
+	}
+}
+
+// writeThreeRecords writes three chained records with New and returns the path.
+func writeThreeRecords(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := New(path, 0)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for _, e := range []AuditEvent{makeEvent("nmap", "192.0.2.1"), makeEvent("dns", "example.com"), makeEvent("tls", "example.org")} {
+		if err := l.Log(e); err != nil {
+			t.Fatalf("Log: %v", err)
+		}
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	return path
+}
+
+func TestLogger_OpenResumesChain(t *testing.T) {
+	path := writeThreeRecords(t)
+
+	l, err := Open(path, 0)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for _, e := range []AuditEvent{makeEvent("http", "example.net"), makeEvent("nuclei", "example.com")} {
+		if err := l.Log(e); err != nil {
+			t.Fatalf("Log after Open: %v", err)
+		}
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	events := readEvents(t, path)
+	if len(events) != 5 {
+		t.Fatalf("expected 5 events, got %d", len(events))
+	}
+	// The resumed records must continue the chain: seq 4 linked to record 3's hash.
+	if events[3].Seq != 4 {
+		t.Errorf("event[3].Seq = %d, want 4", events[3].Seq)
+	}
+	if events[3].PrevHash != events[2].SelfHash {
+		t.Errorf("resumed chain broken: event[3].PrevHash=%q != event[2].SelfHash=%q",
+			events[3].PrevHash, events[2].SelfHash)
+	}
+
+	n, err := Verify(path)
+	if err != nil {
+		t.Fatalf("Verify after resume: %v", err)
+	}
+	if n != 5 {
+		t.Errorf("Verify count = %d, want 5", n)
+	}
+}
+
+// tamper writes three chained records, rewrites the file through mutate, and
+// returns the tampered path.
+func tamper(t *testing.T, mutate func(lines []string) []string) string {
+	t.Helper()
+	path := writeThreeRecords(t)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	lines = mutate(lines)
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), filePerm); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	return path
+}
+
+func TestVerify_DetectsTampering(t *testing.T) {
+	t.Run("edited field", func(t *testing.T) {
+		path := tamper(t, func(lines []string) []string {
+			var ev AuditEvent
+			if err := json.Unmarshal([]byte(lines[1]), &ev); err != nil {
+				t.Fatalf("unmarshal middle line: %v", err)
+			}
+			ev.Target = "evil.example" // silent edit of a chained field
+			out, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			lines[1] = string(out)
+			return lines
+		})
+		n, err := Verify(path)
+		if err == nil {
+			t.Fatal("Verify accepted an edited record, want error")
+		}
+		if n != 1 {
+			t.Errorf("Verify count = %d, want 1 valid record before the break", n)
+		}
+		t.Logf("detected: %v", err)
+	})
+
+	t.Run("deleted middle line", func(t *testing.T) {
+		path := tamper(t, func(lines []string) []string {
+			return append(lines[:1], lines[2:]...)
+		})
+		n, err := Verify(path)
+		if err == nil {
+			t.Fatal("Verify accepted a deleted record, want error")
+		}
+		if n != 1 {
+			t.Errorf("Verify count = %d, want 1 valid record before the break", n)
+		}
+		t.Logf("detected: %v", err)
+	})
+
+	t.Run("swapped lines", func(t *testing.T) {
+		path := tamper(t, func(lines []string) []string {
+			lines[1], lines[2] = lines[2], lines[1]
+			return lines
+		})
+		n, err := Verify(path)
+		if err == nil {
+			t.Fatal("Verify accepted swapped records, want error")
+		}
+		if n != 1 {
+			t.Errorf("Verify count = %d, want 1 valid record before the break", n)
+		}
+		t.Logf("detected: %v", err)
+	})
+}
+
+// TestVerify_NewLogOnly is the regression: a file written by New+Log alone
+// (no Open) must verify clean.
+func TestVerify_NewLogOnly(t *testing.T) {
+	path := writeThreeRecords(t)
+	n, err := Verify(path)
+	if err != nil {
+		t.Fatalf("Verify on New+Log file: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("Verify count = %d, want 3", n)
 	}
 }

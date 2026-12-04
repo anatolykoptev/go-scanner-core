@@ -58,6 +58,8 @@ composite comma-lists and boolean script grammar.
 Append-only JSONL logger with a SHA-256 hash chain: each record hashes the previous, so any
 edit, deletion, or truncation of history breaks the chain and is detectable. Log rotation
 preserves numbered segments and carries the chain across the boundary.
+`audit.Open` resumes an existing chain so separate processes can append to the same log;
+`audit.Verify` re-derives the chain end-to-end and reports the first broken record.
 
 ### `target` — normalization + classification
 
