@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -60,6 +61,116 @@ func New(path string, maxSizeBytes int64) (*Logger, error) {
 	}, nil
 }
 
+// Open opens (or creates) the JSONL audit log at path in append mode, like
+// New, but if the file already holds records it resumes the existing hash
+// chain: it reads the LAST complete record and continues from it (seq = that
+// record's Seq, prev_hash = that record's SelfHash), so a second process
+// appending to the same file does not start a disconnected chain segment.
+// A torn last line — no trailing newline, or invalid JSON — is handled the
+// way recoverFile handles a failed rotation: the logger stays usable and
+// keeps appending in place, and the chain resumes from the last complete
+// record before the torn tail (the torn bytes are left on disk, not
+// rewritten). An empty file, or one with no complete record, behaves exactly
+// like New: fresh chain from zeroHash at seq 1.
+func Open(path string, maxSizeBytes int64) (*Logger, error) {
+	l, err := New(path, maxSizeBytes)
+	if err != nil {
+		return nil, err
+	}
+	seq, prevHash, err := lastChainAnchor(path)
+	if err != nil {
+		_ = l.Close()
+		return nil, fmt.Errorf("audit: resume chain: %w", err)
+	}
+	l.seq = seq
+	l.prevHash = prevHash
+	return l, nil
+}
+
+// lastChainAnchor returns the Seq and SelfHash of the last complete JSONL
+// record in path — one that ends with a newline and parses cleanly as an
+// AuditEvent. Scanning stops at the first torn line (missing trailing
+// newline or invalid JSON), which never becomes the anchor. A file holding no
+// complete record yields seq 0 and zeroHash, matching New's genesis state.
+func lastChainAnchor(path string) (seq uint64, prevHash string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, zeroHash, err
+	}
+	defer func() { _ = f.Close() }()
+
+	var last AuditEvent
+	found := false
+	sc := bufio.NewReader(f)
+	for {
+		line, readErr := sc.ReadString('\n')
+		if readErr != nil {
+			break // EOF; a non-empty line here is a torn tail, ignored
+		}
+		var ev AuditEvent
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			break // invalid JSON: treat as torn, stop scanning
+		}
+		last = ev
+		found = true
+	}
+	if !found {
+		return 0, zeroHash, nil
+	}
+	return last.Seq, last.SelfHash, nil
+}
+
+// Verify reads the JSONL audit log at path and re-derives every record's
+// self_hash exactly as Logger.Log computes it (sha256 of prev_hash || record
+// JSON with self_hash empty), checks that each prev_hash links to the
+// previous record's self_hash, and that seq increments by 1 between
+// consecutive records. It returns the count of records verified before the
+// first problem; on a broken chain or corrupt line it returns an error naming
+// the first broken record and why (edited, reordered/deleted, or a seq gap).
+// The first record's seq and prev_hash are taken as the segment's baseline —
+// a rotated segment starts mid-chain, so its genesis anchor lives in the
+// previous segment, not in this file. An empty file verifies as (0, nil).
+func Verify(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("audit: open: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	var prevSelfHash string
+	prevSeq := uint64(0)
+	n := 0
+	sc := bufio.NewReader(f)
+	for ln := 1; ; ln++ {
+		line, readErr := sc.ReadString('\n')
+		if readErr != nil {
+			if line != "" {
+				return n, fmt.Errorf("audit: record %d: torn last line (no trailing newline)", ln)
+			}
+			return n, nil
+		}
+		var ev AuditEvent
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			return n, fmt.Errorf("audit: record %d: invalid JSON (edited or corrupted line)", ln)
+		}
+		recomputed, err := computeSelfHash(ev.PrevHash, ev)
+		if err != nil {
+			return n, fmt.Errorf("audit: record %d: remarshal: %w", ln, err)
+		}
+		if recomputed != ev.SelfHash {
+			return n, fmt.Errorf("audit: record %d (seq %d): edited, self_hash does not match recomputed hash", ln, ev.Seq)
+		}
+		if ln > 1 {
+			if err := checkChainLink(ln, ev, prevSelfHash, prevSeq); err != nil {
+				return n, err
+			}
+		}
+		prevSelfHash = ev.SelfHash
+		prevSeq = ev.Seq
+		n++
+	}
+}
+
 // Log appends event to the JSONL file as one record, filling in TS, Seq,
 // PrevHash, and SelfHash — any caller-supplied values in those fields are
 // overwritten. Rotates the current segment first if it has grown past
@@ -88,14 +199,10 @@ func (l *Logger) Log(event AuditEvent) error {
 	event.PrevHash = l.prevHash
 	event.SelfHash = "" // exclude from hash input
 
-	// Marshal without self_hash to produce the hash input.
-	intermediate, err := json.Marshal(event)
+	selfHash, err := computeSelfHash(l.prevHash, event)
 	if err != nil {
 		return fmt.Errorf("audit: marshal: %w", err)
 	}
-
-	sum := sha256.Sum256(append([]byte(l.prevHash), intermediate...))
-	selfHash := fmt.Sprintf("%x", sum)
 
 	event.SelfHash = selfHash
 
@@ -129,6 +236,34 @@ func (l *Logger) Close() error {
 	err := l.file.Close()
 	l.file = nil
 	return err
+}
+
+// computeSelfHash returns the chain hash for event chained after prevHash:
+// sha256(prev_hash || JSON of event with self_hash empty). ONE source of
+// truth for the hash rule — both Logger.Log (writing) and Verify (rechecking)
+// must go through it so writer and verifier can never disagree. event is
+// taken by value; the caller's copy is not modified.
+func computeSelfHash(prevHash string, event AuditEvent) (string, error) {
+	event.SelfHash = ""
+	intermediate, err := json.Marshal(event)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append([]byte(prevHash), intermediate...))
+	return fmt.Sprintf("%x", sum), nil
+}
+
+// checkChainLink reports why ev does not continue the chain: its prev_hash
+// must equal the previous record's self_hash, and its seq must be the
+// previous seq plus one. Returns nil when both hold.
+func checkChainLink(ln int, ev AuditEvent, prevSelfHash string, prevSeq uint64) error {
+	if ev.PrevHash != prevSelfHash {
+		return fmt.Errorf("audit: record %d (seq %d): reordered or deleted, prev_hash does not match previous self_hash", ln, ev.Seq)
+	}
+	if ev.Seq != prevSeq+1 {
+		return fmt.Errorf("audit: record %d (seq %d): gap, expected seq %d", ln, ev.Seq, prevSeq+1)
+	}
+	return nil
 }
 
 // rotateIfNeeded rotates the current segment aside and opens a fresh one when it

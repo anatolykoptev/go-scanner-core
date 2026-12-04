@@ -15,7 +15,10 @@
 // hash chain — a verifier reading segment N+1 must still start from segment
 // N's last self_hash, not from the chain's genesis zero-hash.
 //
-// audit does not verify its own chain; that is a read-side concern for
-// whatever consumes the JSONL (see [ExampleLogger] for the shape of a
+// [Logger.Open] resumes an existing chain so separate processes can append
+// to the same log without starting a disconnected segment. [Verify]
+// re-derives the chain end-to-end from a JSONL file and reports the first
+// broken record (audit does not verify its own chain while writing; that is
+// a read-side concern — see [ExampleLogger] for the shape of a hand-rolled
 // verifier).
 package audit
